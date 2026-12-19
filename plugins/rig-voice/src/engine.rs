@@ -15,7 +15,7 @@ use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
 use rig_harness::rig_core::link::{Ordered, Protocol};
 use rig_harness::rig_core::live::{
-    LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, Voice, VoiceId,
+    LiveControl, LiveEvent, LiveLane, LiveMedia, LiveSetup, ReplyStatus, Voice, VoiceId,
 };
 use rig_harness::rig_core::providers::gemini::{GeminiConfig, live::GeminiLive};
 use rig_harness::rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
@@ -25,7 +25,7 @@ use rig_http::tungstenite::TungsteniteClient;
 
 use crate::audio::{self, Device, WavWriter};
 use crate::trace::Trace;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Whose live model answers.
@@ -88,8 +88,13 @@ impl Provider {
 #[derive(Clone, Debug)]
 pub enum Source {
     Microphone,
+    /// A local datagram socket to hear instead of a microphone. No devices.
+    Wire(PathBuf),
     /// A WAV clip played once as a microphone would, then silence: for tests.
     Clip(PathBuf),
+    /// A script in the live model's place, for tests that cost nothing: no
+    /// provider is dialed and no device opened. See [`crate::script`].
+    Script(PathBuf),
 }
 
 /// What a session is opened with.
@@ -102,14 +107,20 @@ pub struct Config {
     pub instructions: String,
     pub tools: Vec<ToolDefinition>,
     pub source: Source,
-    /// Play the replies on the speaker; without it they are dropped.
+    /// Play replies on a speaker (ignored on a wire).
     pub speaker: bool,
+    /// With `Source::Wire`, send playback to this socket instead of a speaker.
+    pub wire_out: Option<PathBuf>,
     /// Keep the microphone open while a reply plays, so the person can speak
     /// over it. Off, the model never hears itself through loudspeakers.
     pub barge_in: bool,
     /// The loudness (RMS of 16-bit samples) that opens the microphone's gate;
     /// 0 sends everything. A closed gate sends, and costs, nothing.
     pub gate: u32,
+    /// OpenAI audio.input.turn_detection, default semantic VAD.
+    pub turn_detection: Option<serde_json::Map<String, Value>>,
+    /// Reconcile interrupted requests for the operator, not a test caller.
+    pub recover_bursts: bool,
     /// End the session after this long with nothing heard, said or called.
     pub idle_close: Option<Duration>,
     /// Where the session's debug records go.
@@ -127,6 +138,8 @@ pub enum Up {
     Heard(String),
     /// What the model said, whole.
     Said(String),
+    /// Check an unsupported spoken action against the current roster.
+    ClaimCheck(String),
     Call { id: u64, name: String, arguments: String },
     /// Cumulative usage, as the provider reports it.
     Usage(String),
@@ -146,6 +159,8 @@ pub enum Down {
     /// Text for the model that the person did not say, such as news of
     /// the agent's turn. The model answers it aloud.
     Note(String),
+    /// Discard this note if its question closes before the line goes quiet.
+    Reminder { text: String, open: std::sync::Weak<()> },
     Stop,
 }
 
@@ -169,6 +184,24 @@ impl Drop for Handle {
 
 /// Open a session on a thread of its own. `wake` is called after each [`Up`].
 pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Result<Handle> {
+    start(config, wake, None)
+}
+
+/// Like `spawn`, but drop the provider connection and devices at the deadline,
+/// even if connecting or waiting for a graceful close.
+pub fn spawn_until(
+    config: Config,
+    wake: impl Fn() + Send + 'static,
+    deadline: Instant,
+) -> std::io::Result<Handle> {
+    start(config, wake, Some(deadline))
+}
+
+fn start(
+    config: Config,
+    wake: impl Fn() + Send + 'static,
+    deadline: Option<Instant>,
+) -> std::io::Result<Handle> {
     let (up, ups) = channel();
     let (down, downs) = channel();
     std::thread::Builder::new()
@@ -183,12 +216,30 @@ pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Resul
                 .build();
             let began = Instant::now();
             tell(Up::Connecting);
-            let over = match runtime {
-                Ok(runtime) => runtime.block_on(async {
+            let over = match (&config.source, runtime) {
+                (Source::Script(script), _) => {
+                    // A script's `said` closes the reply, including preceding calls.
+                    let called = std::cell::Cell::new(false);
+                    crate::script::run(script, &config, &downs, &|event| {
+                        let claim = match &event {
+                            Up::Heard(_) => { called.set(false); None }
+                            Up::Call { .. } => { called.set(true); None }
+                            Up::Said(text) if !called.replace(false) && claims_action(text) => {
+                                Some(text.clone())
+                            }
+                            _ => None,
+                        };
+                        tell(event);
+                        if let Some(text) = claim {
+                            tell(Up::ClaimCheck(text));
+                        }
+                    }).map(|()| Over::Stopped)
+                }
+                (_, Ok(runtime)) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
-                    dial(&config, &mut io, &downs, &tell).await
+                    bounded(deadline, dial(&config, &mut io, &downs, &tell)).await
                 }),
-                Err(error) => Err(error.to_string()),
+                (_, Err(error)) => Err(error.to_string()),
             };
             let how = match &over {
                 Ok(Over::Stopped) => "stopped".to_owned(),
@@ -210,9 +261,28 @@ pub fn spawn(config: Config, wake: impl Fn() + Send + 'static) -> std::io::Resul
     Ok(Handle { up: ups, down })
 }
 
+async fn bounded(
+    deadline: Option<Instant>,
+    session: impl Future<Output = Result<Over, String>>,
+) -> Result<Over, String> {
+    match deadline {
+        Some(end) => tokio::time::timeout_at(end.into(), session)
+            .await
+            .map_err(|_| "voice session reached its time limit".to_owned())?,
+        None => session.await,
+    }
+}
+
 enum Over {
     Stopped,
     Provider(String),
+}
+
+fn session_extra(provider: Provider, detection: Option<&serde_json::Map<String, Value>>) -> Option<Value> {
+    (provider == Provider::OpenAi).then(|| {
+        let vad = detection.map_or_else(|| json!({"type":"semantic_vad"}), |map| json!(map));
+        json!({"audio": {"input": {"turn_detection": vad}}})
+    })
 }
 
 async fn dial(
@@ -226,6 +296,7 @@ async fn dial(
         instructions: config.instructions.clone(),
         voice: config.voice.clone().map(VoiceId::Named),
         tools: config.tools.clone(),
+        extra: session_extra(config.provider, config.turn_detection.as_ref()),
         ..LiveSetup::default()
     };
     let text = |error: &dyn std::fmt::Display| error.to_string();
@@ -249,7 +320,7 @@ async fn dial(
 }
 
 /// A frame of the microphone, in milliseconds.
-const FRAME_MS: u64 = 40;
+pub(crate) const FRAME_MS: u64 = 40;
 /// How long the gate stays open after the last loud frame: the silence a
 /// provider needs to hear before it takes the turn as ended.
 const HANG: Duration = Duration::from_millis(1400);
@@ -266,30 +337,49 @@ struct Io {
     microphone: Option<Device>,
     clip: Option<(VecDeque<i16>, u32)>,
     speaker: Option<Device>,
+    wire: Option<audio::Wire>,
 }
 
 impl Io {
     fn open(config: &Config) -> Result<Self, String> {
         let (mut microphone, mut clip) = (None, None);
+        let mut wire = None;
         match &config.source {
+            Source::Wire(input) => {
+                let output = config.wire_out.as_deref().ok_or("missing wire output path")?;
+                wire = Some(audio::Wire::open(input, output)?);
+            }
             Source::Microphone => microphone = Some(audio::microphone()?),
             Source::Clip(path) => {
                 let (samples, rate) = audio::read_wav(path)?;
                 clip = Some((samples.into(), rate));
             }
+            Source::Script(_) => {}
         }
-        let speaker = config.speaker.then(audio::speaker).transpose()?;
+        let speaker = (config.speaker && wire.is_none()).then(audio::speaker).transpose()?;
         Ok(Self {
             microphone,
             clip,
             speaker,
+            wire,
         })
     }
 
-    /// The next `count` samples at `rate`: what the microphone took, or the
-    /// clip's and then silence.
+    /// A stalled loop must not burst a backlog of wire audio.
+    fn next_tick(&self, due: Duration, now: Duration) -> Duration {
+        let frame = Duration::from_millis(FRAME_MS);
+        if self.wire.is_some() && now >= due + frame {
+            now + frame
+        } else {
+            due + frame
+        }
+    }
+
+    /// The next `count` samples at `rate`, padded with silence.
     fn frame(&mut self, rate: u32, count: usize) -> Result<Vec<i16>, String> {
-        let mut frame = if let Some(microphone) = &self.microphone {
+        let mut frame = if let Some(wire) = &mut self.wire {
+            wire.tick(rate)
+        } else if let Some(microphone) = &self.microphone {
             let wanted = count as u64 * u64::from(microphone.rate) / u64::from(rate.max(1));
             // The microphone runs from before the session is ready, and this
             // side takes it at its own rate: what it holds beyond a few frames
@@ -310,15 +400,20 @@ impl Io {
         Ok(frame)
     }
 
-    fn play(&self, pcm: &[u8], rate: u32) -> Result<(), String> {
-        let Some(speaker) = &self.speaker else {
+    fn play(&mut self, pcm: &[u8], rate: u32) -> Result<(), String> {
+        if self.speaker.is_none() && self.wire.is_none() {
             return Ok(());
-        };
+        }
         let samples: Vec<i16> = pcm
             .chunks_exact(2)
             .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
             .collect();
-        speaker.give(audio::resample(&samples, rate, speaker.rate))
+        if let Some(wire) = &mut self.wire {
+            wire.give(&samples, rate);
+        } else if let Some(speaker) = &self.speaker {
+            speaker.give(audio::resample(&samples, rate, speaker.rate))?;
+        }
+        Ok(())
     }
 
     /// Drop what the microphone holds: it heard the speaker.
@@ -328,14 +423,18 @@ impl Io {
         }
     }
 
-    fn hush(&self) {
+    fn hush(&mut self) {
+        if let Some(wire) = &mut self.wire {
+            wire.hush();
+        }
         if let Some(speaker) = &self.speaker {
             let _ = speaker.take(usize::MAX);
         }
     }
 
     fn playing(&self) -> bool {
-        self.speaker.as_ref().is_some_and(|speaker| speaker.held() > 0)
+        self.wire.as_ref().is_some_and(audio::Wire::playing)
+            || self.speaker.as_ref().is_some_and(|speaker| speaker.held() > 0)
     }
 }
 
@@ -367,6 +466,124 @@ fn loudness(frame: &[i16]) -> u32 {
     (sum / frame.len().max(1) as f64).sqrt() as u32
 }
 
+/// Only direct, first-person or subjectless confirmations, not recaps or status.
+fn claims_action(text: &str) -> bool {
+    static CLAIM: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| regex::Regex::new(concat!(
+            r"(?ix)^\s*(?:(?:all\s*right|okay|ok|sure|done)[,.!—:\s]+)?",
+            r"(?:(?:i(?:['’](?:m|ve)|\s+(?:am|have))?\s+)?(?:just\s+)?",
+            r"(?:switch(?:ing|ed)\s+(?:over\s+)?to|sent|sending|stopped|stopping|",
+            r"allowed|denied|answered|created)|",
+            r"(?:(?:you|we)(?:['’]re|\s+are)\s+)?now\s+on\s+agent\s+\w+)\b",
+        )));
+    CLAIM.as_ref().is_ok_and(|pattern| pattern.is_match(text))
+}
+
+#[derive(Debug, PartialEq)]
+enum FollowUp {
+    Recover(String),
+    Check(String),
+}
+
+/// Collect requests across interrupted replies until a substantive completion
+/// has settled. Input transcripts can trail even the end of a reply.
+#[derive(Default)]
+struct Burst {
+    utterances: Vec<(Option<String>, String)>,
+    fragments: String,
+    calls: Vec<String>,
+    spoken: String,
+    output: bool,
+    cut: bool,
+    completed: bool,
+}
+
+impl Burst {
+    fn observe<E>(&mut self, event: &LiveEvent<E>) {
+        match event {
+            // Reserve the spoken order even if transcriptions finish out of order.
+            LiveEvent::PersonStarted { item: Some(id) } => {
+                self.utterances.push((Some(id.clone()), String::new()));
+            }
+            LiveEvent::Heard { item, text, done, .. } => {
+                if let Some(id) = item {
+                    // A partial transcription is not a request.
+                    if !done {
+                        return;
+                    }
+                    let slot = self.utterances.iter_mut().find(|(key, _)| key.as_ref() == Some(id));
+                    if let Some((_, words)) = slot {
+                        words.clone_from(text);
+                    } else {
+                        self.utterances.push((item.clone(), text.clone()));
+                    }
+                } else if *done {
+                    self.fragments.clear();
+                    self.utterances.push((None, text.clone()));
+                } else {
+                    self.fragments.push_str(text);
+                }
+            }
+            LiveEvent::ReplyStarted { .. } => {
+                self.output = false;
+                self.spoken.clear();
+            }
+            LiveEvent::Audio(_) => self.output = true,
+            LiveEvent::Said { text, done, .. } => {
+                self.output |= !text.is_empty();
+                if *done {
+                    self.spoken.clear();
+                }
+                self.spoken.push_str(text);
+            }
+            LiveEvent::ToolCall { name, arguments, .. } => {
+                self.output = true;
+                self.calls.push(format!("{name} {arguments}"));
+            }
+            LiveEvent::ReplyEnded { status, .. } => {
+                // Providers without item ids or final captions (Gemini).
+                self.finish_fragments();
+                self.cut |= *status == ReplyStatus::Cut && !self.output;
+                self.completed = *status == ReplyStatus::Completed && self.output;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_fragments(&mut self) {
+        if !self.fragments.is_empty() {
+            self.utterances.push((None, std::mem::take(&mut self.fragments)));
+        }
+    }
+
+    fn settle(&mut self, trace: &Trace) -> Option<FollowUp> {
+        if !self.completed {
+            return None;
+        }
+        self.finish_fragments();
+        let burst = std::mem::take(self);
+        let utterances: Vec<_> = burst.utterances.iter().map(|(_, s)| s.trim())
+            .filter(|s| !s.is_empty()).collect();
+        if utterances.is_empty() || (!burst.cut && utterances.len() == 1) {
+            // A tool result can start a separate provider reply immediately.
+            // Its confirmation still belongs to the same unsettled turn.
+            return (burst.calls.is_empty() && claims_action(&burst.spoken))
+                .then_some(FollowUp::Check(burst.spoken));
+        }
+        trace.record("recovered", json!({"utterances": utterances, "calls": burst.calls}));
+        let said = utterances.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>().join(" ");
+        let called = if burst.calls.is_empty() { "no tools".to_owned() } else { burst.calls.join("; ") };
+        Some(FollowUp::Recover(format!(
+            "{} The person said several things in a row and your replies to the earlier ones \
+             were cut off before you acted. They said, in order: {said} Since then you called: \
+             {called}. Do now, in order, each request among them that you have not done yet, \
+             one tool call each. Do not repeat anything already done. If nothing is missing, \
+             say nothing.", crate::plugin::FROM_RIG
+        )))
+    }
+}
+
 async fn converse<M>(
     machine: M,
     dial: Request<NoBody>,
@@ -393,7 +610,6 @@ where
     // The gate as last traced, and the microphone's levels since.
     let (mut traced, mut levels, mut levels_at) = ((false, false), Levels::default(), Duration::ZERO);
     let mut sounded = true;
-    let frame = Duration::from_millis(FRAME_MS);
     let mut next_frame = None::<Duration>;
     // The calls that wait for a result, by the id the holder knows them by.
     let (mut calls, mut next_call) = (HashMap::<u64, (u64, String)>::new(), 0_u64);
@@ -416,7 +632,9 @@ where
     let mut problem = None::<String>;
     // Notes wait until the model is silent: a provider refuses text sent
     // while it replies. `settled_at` is when it was last busy.
-    let (mut notes, mut replying, mut settled_at) = (VecDeque::<String>::new(), false, Duration::ZERO);
+    let (mut notes, mut replying, mut settled_at) = (VecDeque::new(), false, Duration::ZERO);
+    let mut burst = Burst::default();
+    let mut speaking = false;
     let connect_by = Duration::from_secs(20);
     loop {
         let turned = {
@@ -433,7 +651,7 @@ where
             let Some(due) = next_frame else {
                 return Err("no answer from the provider in 20 seconds".to_owned());
             };
-            next_frame = Some(due + frame);
+            next_frame = Some(io.next_tick(due, now));
             loop {
                 match downs.try_recv() {
                     Ok(Down::Result { id, output }) => {
@@ -447,7 +665,8 @@ where
                             active_at = now;
                         }
                     }
-                    Ok(Down::Note(note)) => notes.push_back(note),
+                    Ok(Down::Note(note)) => notes.push_back((note, None)),
+                    Ok(Down::Reminder { text, open }) => notes.push_back((text, Some(open))),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
                             stopping = true;
@@ -465,20 +684,32 @@ where
                 over = Some(Over::Stopped);
                 let _ = session.control(now, LiveControl::Close);
             }
-            let samples = io.frame(input_rate, frame_len)?;
-            if io.playing() {
+            let playing = io.playing();
+            let mut samples = io.frame(input_rate, frame_len)?;
+            if playing {
                 played_at = Some(now);
             }
             // Loudspeakers feed the reply back into the microphone, and for
             // a moment after the last sample left the queue.
-            let echo = !config.barge_in && played_at.is_some_and(|at| now < at + ECHO_TAIL);
+            // Wires never loop playback back into the input, so a peer can
+            // answer immediately after the last packet, with no echo tail.
+            let echo = !config.barge_in
+                && match &io.wire {
+                    Some(_) => playing,
+                    None => played_at.is_some_and(|at| now < at + ECHO_TAIL),
+                };
             if echo {
+                if io.wire.is_some() {
+                    samples.fill(0);
+                }
                 io.deafen();
             }
             if loudness(&samples) >= config.gate && !echo {
                 loud_at = Some(now);
             }
-            let open = !echo && loud_at.is_some_and(|at| now < at + HANG);
+            // Semantic VAD can need more silence than HANG. Automatic turns
+            // ignore EndOfSpeech, so keep feeding frames until speech_stopped.
+            let open = !echo && (speaking || loud_at.is_some_and(|at| now < at + HANG));
             let loud = loudness(&samples);
             levels.note(loud, open);
             if traced != (open, echo) {
@@ -489,8 +720,16 @@ where
                 levels_at = now;
                 trace.record("levels", std::mem::take(&mut levels).json());
             }
-            let quiet = !replying && calls.is_empty() && !open && now >= settled_at + NOTE_AFTER;
-            if quiet && !stopping && let Some(note) = notes.pop_front() {
+            let quiet = !replying && calls.is_empty() && !speaking && !open && now >= settled_at + NOTE_AFTER;
+            if quiet && !stopping && let Some(action) = burst.settle(trace) {
+                match action {
+                    FollowUp::Recover(note) => notes.push_front((note, None)),
+                    FollowUp::Check(text) => tell(Up::ClaimCheck(text)),
+                }
+            }
+            if quiet && !stopping && let Some((note, open)) = notes.pop_front()
+                && open.is_none_or(|token| token.upgrade().is_some())
+            {
                 trace.record("note_sent", json!({"text": note}));
                 // The answer to it takes a moment to begin.
                 settled_at = now + NOTE_AFTER;
@@ -526,6 +765,9 @@ where
             }
         }
         while let Some(event) = session.event() {
+            if config.recover_bursts {
+                burst.observe(&event);
+            }
             match event {
                 LiveEvent::Ready { .. } => {
                     let took = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
@@ -565,10 +807,15 @@ where
                     flush(&mut said, Up::Said);
                 }
                 LiveEvent::PersonStarted { .. } => {
+                    speaking = config.provider == Provider::OpenAi;
                     trace.record("person_started", json!({}));
                     io.hush();
                 }
-                LiveEvent::PersonStopped => trace.record("person_stopped", json!({})),
+                LiveEvent::PersonStopped => {
+                    speaking = false;
+                    settled_at = now;
+                    trace.record("person_stopped", json!({}));
+                }
                 LiveEvent::Audio(chunk) => {
                     if !std::mem::replace(&mut sounded, true) {
                         trace.record("reply_sounded", json!({}));
@@ -625,3 +872,6 @@ where
     }
 }
 
+
+#[cfg(all(test, unix))]
+mod tests;

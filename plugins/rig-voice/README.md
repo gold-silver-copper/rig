@@ -33,26 +33,102 @@ headphones), `gate` (how loud the microphone must be to send, default 350),
 `instructions`, `mute`, `panel_width`, `debug`, `record`, and `clip` (a WAV
 file in the microphone's place, for tests).
 
+OpenAI uses semantic turn detection at default eagerness. To use silence
+instead, set `turn_detection = { type = "server_vad", silence_duration_ms = 700 }`
+under `[voice]`. This table replaces the default `audio.input.turn_detection`;
+Gemini and xAI ignore it.
+
+After interrupted replies or several utterances in a row, the operator gets
+one quiet-time note listing the requests and tools already called (`recovered`
+in the debug trace). An agent waiting on a question is blocked. The operator
+gets reminders at 30 seconds and two minutes if it remains unanswered.
+
+## Numbered orchestrators
+
+One operator stays on the line while several coding agents work. The first
+is agent 1; there is no need to say a number when working with just one.
+Try “create an agent named api”, “switch to agent two”, “check the build”,
+“switch back to one”, and later “what is two doing?” Switching changes the
+terminal view without moving a task, interrupting work or reopening voice.
+Looking at a sub-agent selects its top-level orchestrator for voice tasks.
+
+- `/orchestrators` or `list_agents` lists numbers, names, selection,
+  directories, models, activity, sub-agents and open questions. Numbers
+  survive `/reload` and resume. Closed numbers aren't reassigned.
+- `/orchestrator new [dir] [name] [model]` or `new_agent` (optional `directory`,
+  `name`, `model`) creates without switching. Settings come from agent 1,
+  or the oldest surviving orchestrator, **not** whichever is on screen.
+  The command takes whitespace-separated words; the tool accepts spaces
+  in paths and names. Models are catalog names like `vendor/model`.
+- A directory must exist. `~` and `~/…` start at home; other relative
+  paths start at the session directory.
+  An explicit `WorkDir` confines file tools and sets the shell's starting
+  directory; it is not a shell sandbox. It does **not** reload project
+  instructions: Rig's `AGENTS.md` section is shared across the session.
+- `/orchestrator N` or `switch_agent` with `agent: N` selects and shows N.
+  The keyboard and voice use the same selection. A switch is never `/new`
+  or `/resume`.
+
 ## What the model can do
 
-- `send_prompt`, and `stop_turn` to interrupt the agent without leaving rig.
+- `send_prompt` requires `agent` and `text`. The operator supplies the number
+  intended when the person spoke, even if the view has since moved.
+  The roster remembers the last recipient separately from the selection.
+  `stop_turn` also requires `agent`: asking the operator to be quiet should
+  leave agents working. `agent_status` and `read_conversation` take optional `agent`,
+  defaulting to the selected orchestrator. Status includes the last task,
+  open or recent tools with arguments and the end of the latest reply.
 - `run_command` for any slash command. `/quit`, `/new`, `/resume`, `/update`
   and `/logout`, and Ctrl+D, go ahead only after the person answered a
   question about them aloud: rig refuses the first call, or the model asked
   in words that name the action.
 - `read_conversation` for what the user and the agent said, and `look` for
-  the screen. On connect the model is briefed on the session: the agent's
-  state, the latest messages, and the end of the voice log.
+  the screen. On connect the model is briefed on the roster and selection,
+  the selected agent's latest messages and the end of the voice log.
 - `read_instructions` for the person's own `RIG_HOME/AGENTS.md`, by heading or search. A short background
   file, `RIG_HOME/voice/background.md` (or `[voice] background`), is told to the model whole at each connect:
   who the person is, how they work, the names it will hear.
-- `answer_question` for a question rig asks; `type_text` and `press_keys`.
-- Rig tells it when the agent's turn ends or fails and when a question opens.
+- `answer_question` with `question` (an id like `q7`), `choice` and/or `text`.
+  Only a lone question can be answered without its id. `type_text` and
+  `press_keys` always operate on the screen.
+- Rig names the orchestrator when its turn ends or fails, when it or one
+  of its sub-agents asks a question, and when the selection changes.
 
 What was heard, said and done is kept in `voice/log.jsonl` of the session's
 directory, apart from the agent's conversation, and shown in a panel on the
 right. It survives `/reload` and resuming the session, and its end briefs the
 next live session, which otherwise remembers nothing.
+
+## Testing with a second voice
+
+On Unix, two live providers can talk without microphones or speakers. Both
+sessions incur provider charges. Use a **private** test home and a fresh,
+short, absolute directory (mode 0700) for the two sockets. Set `[voice]`
+`wire = "/absolute/dir"` in that home's settings, with no `script` configured.
+Start Rig, turn voice on, and wait for `● mic` before starting the caller.
+The caller reads only its provider's key environment variable. For example,
+from the plugin directory:
+
+```sh
+cargo run --locked --example caller -- xai grok-voice-latest /absolute/dir \
+  /absolute/persona.txt /absolute/caller.jsonl --idle 20 --max-seconds 90
+```
+
+The persona file is plain text, for example:
+
+> You're a developer at a keyboard you cannot use. Ask which agent is
+> selected. Ask to switch to agent two. Ask what it is doing. Report whether
+> the operator named agent two and described its state.
+
+The caller starts speaking, waits for spoken replies, and ends with
+`done {verdict, notes}`. It defaults to 20 seconds idle and 90 seconds total.
+**Stop the operator separately** with `/voice off`; the caller limits do not
+limit Rig. The sockets `operator.sock` and `caller.sock` carry one 40 ms
+frame per datagram (24 kHz mono s16le). Missing peers sound like silence;
+a slow reader loses packets. Keep both traces private. Provider usage, when
+reported in a non-audio frame, is copied to `t: "usage"` under `usage`
+before the frame text is shortened. Don't count the same usage again from
+`wire_received` or aggregate cumulative updates as deltas.
 
 ## Finding out what went wrong
 
@@ -84,6 +160,7 @@ does not record websockets, so it shows nothing of a live session.
   `Voice` machines. It gates the microphone by loudness, closes it while the
   speaker sounds, plays replies, hands tool calls to its holder, and passes
   notes to the model once it is silent.
+- `roster.rs`: saved numbers, selection, status and orchestrator commands.
 - `tools.rs`: the model's tools and the guard on session-ending actions.
 - `log.rs`: the voice log, its file and its panel.
 - `plugin.rs`: settings, `/voice`, the key, the briefing and the events.
@@ -101,4 +178,6 @@ does not record websockets, so it shows nothing of a live session.
   only the briefing.
 - The toggle key does nothing while a list or question is open.
 - GPT Live is not supported: it takes no tool list.
-- No tests in the crate; it is outside the workspace lints and lockfile.
+
+Run `cargo test` in `plugins/rig-voice` in this checkout for headless
+switching and session-restore tests with an offline scripted model.
