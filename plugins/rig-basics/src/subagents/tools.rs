@@ -90,6 +90,7 @@ pub(super) fn add(app: &mut App) {
     app.add_open_tool(TASK, TASK_DESCRIPTION, independent(), on_task)
         .add_open_tool(MESSAGE, MESSAGE_DESCRIPTION, independent(), on_message)
         .add_open_tool(WAIT, WAIT_DESCRIPTION, independent(), on_wait)
+        .add_systems(AgentPass, foreground.in_set(PrepareSystems::Adapt))
         .add_systems(
             Update,
             send_briefs
@@ -97,6 +98,20 @@ pub(super) fn add(app: &mut App) {
                 .before(AgentLoop),
         );
     describe_defaults(app.world_mut());
+}
+
+/// A wait or join must keep the reply open even while the call is queued.
+fn foreground(calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut commands: Commands) {
+    for (entity, request) in &calls {
+        let function = &request.call.function;
+        let name = function.name.as_str();
+        if name == WAIT
+            || (name == TASK
+                && function.arguments.get("join").and_then(|v| v.as_bool()) == Some(true))
+        {
+            commands.entity(entity).insert(Foreground);
+        }
+    }
 }
 
 /// Says in `task`'s `model` and `tools` parameters what [`SubagentDefaults`]

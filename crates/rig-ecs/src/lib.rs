@@ -100,8 +100,9 @@ pub mod prelude {
         ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
-        Adapted, Backoff, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery, ReportedUsage,
-        RetryVerdict, SentTo, SideCall, StreamDelta, StreamTiming, TurnCall,
+        Adapted, Backoff, Detached, Exiting, FirstStreamed, Foreground, ModelRequest, Patience,
+        Rebuilt, Recovery, ReportedUsage, RetryVerdict, SentTo, SideCall, StreamDelta,
+        StreamTiming, TurnCall,
     };
     pub use crate::{AgentPlugin, AppPluginExt};
     pub use rig_core::conversation::{
@@ -251,6 +252,7 @@ impl Plugin for AgentPlugin {
             .init_resource::<Wake>()
             .init_resource::<model::Models>()
             .init_resource::<retry::RetryPolicy>()
+            .init_resource::<turn::Patience>()
             .init_resource::<tools::UnavailableCalls>()
             .add_message::<Notice>()
             .add_message::<session_log::ConversationChanged>()
@@ -291,6 +293,7 @@ impl Plugin for AgentPlugin {
             .add_observer(requests::end_with_settled)
             .add_observer(requests::refuse_ended)
             .add_observer(inbox::on_deliver)
+            .add_observer(inbox::keep_recipient)
             .add_observer(turn::on_stop_turn)
             .add_observer(turn::reach_once_gone)
             .add_observer(inbox::unsent_on_turn_end)
